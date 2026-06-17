@@ -1,0 +1,20 @@
+# grafana/provisioning/dashboards/dashboards.yml
+#
+# Le dice a Grafana dónde encontrar los archivos JSON de dashboards.
+# Grafana los carga y sincroniza automáticamente al iniciar.
+# ─────────────────────────────────────────────────────────────
+
+apiVersion: 1
+
+providers:
+  - name: 'default'
+    orgId: 1
+    # Tipo "file": carga dashboards desde archivos JSON en el path indicado
+    type: file
+    disableDeletion: false   # Permite borrar dashboards desde la UI
+    updateIntervalSeconds: 30 # Re-sincroniza cada 30s (útil durante desarrollo)
+    allowUiUpdates: true      # Permite editar dashboards desde la UI
+    options:
+      # Directorio donde están los JSON de dashboards (dentro del contenedor)
+      path: /etc/grafana/provisioning/dashboards
+      foldersFromFilesStructure: true

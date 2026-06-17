@@ -1,0 +1,163 @@
+{
+  "annotations": { "list": [] },
+  "description": "Dashboard de Seguridad: intentos fallidos, tasa de auth errors, saturación",
+  "editable": true,
+  "panels": [
+
+    {
+      "id": 1,
+      "title": "🔐 Intentos de Auth Fallidos (últimas 24h)",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "datasource": "Prometheus",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 50 }, { "color": "red", "value": 200 }] }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["sum"] }, "textMode": "value_and_name", "colorMode": "background" },
+      "targets": [{ "expr": "increase(auth_failed_attempts_total[24h])", "legendFormat": "Auth Failures", "refId": "A" }]
+    },
+
+    {
+      "id": 2,
+      "title": "⚠️ Tasa Actual de Fallos Auth (%)",
+      "type": "gauge",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "datasource": "Prometheus",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 10 }, { "color": "red", "value": 20 }] },
+          "color": { "mode": "thresholds" }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "showThresholdMarkers": true },
+      "targets": [
+        {
+          "expr": "sum(rate(auth_requests_total{status=\"401\"}[5m])) / sum(rate(auth_requests_total[5m])) * 100 or vector(0)",
+          "legendFormat": "Failure Rate %",
+          "refId": "A"
+        }
+      ]
+    },
+
+    {
+      "id": 3,
+      "title": "🛡️ Errores HTTP por Código",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 12, "x": 12, "y": 0 },
+      "datasource": "Prometheus",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["sum"] }, "textMode": "value_and_name", "colorMode": "background" },
+      "targets": [
+        { "expr": "increase(gateway_errors_total{error_type=\"auth_failed\"}[1h])", "legendFormat": "Auth Failed (401)", "refId": "A" },
+        { "expr": "increase(gateway_errors_total{error_type=\"timeout\"}[1h])", "legendFormat": "Timeouts (504)", "refId": "B" },
+        { "expr": "increase(gateway_errors_total{error_type=\"internal\"}[1h])", "legendFormat": "Internal Error (500)", "refId": "C" }
+      ]
+    },
+
+    {
+      "id": 4,
+      "title": "📈 Evolución de Fallos de Autenticación",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 4 },
+      "datasource": "Prometheus",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "unit": "short"
+        }
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "right", "calcs": ["mean", "max", "sum"] },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        { "expr": "rate(auth_failed_attempts_total{reason=\"invalid_token\"}[5m])", "legendFormat": "Token Inválido", "refId": "A" },
+        { "expr": "rate(auth_failed_attempts_total{reason=\"expired\"}[5m])", "legendFormat": "Token Expirado", "refId": "B" },
+        { "expr": "rate(auth_requests_total{status=\"401\"}[5m])", "legendFormat": "Total 401s", "refId": "C" }
+      ]
+    },
+
+    {
+      "id": 5,
+      "title": "📊 Distribución de Errores por Tipo (pie)",
+      "type": "piechart",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "datasource": "Prometheus",
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "options": { "legend": { "displayMode": "table", "placement": "right" }, "pieType": "donut" },
+      "targets": [
+        { "expr": "sum(increase(auth_failed_attempts_total{reason=\"invalid_token\"}[6h]))", "legendFormat": "Token Inválido", "refId": "A" },
+        { "expr": "sum(increase(auth_failed_attempts_total{reason=\"expired\"}[6h]))", "legendFormat": "Token Expirado", "refId": "B" },
+        { "expr": "sum(increase(gateway_errors_total{error_type=\"timeout\"}[6h]))", "legendFormat": "Timeouts", "refId": "C" },
+        { "expr": "sum(increase(gateway_errors_total{error_type=\"internal\"}[6h]))", "legendFormat": "Errores Internos", "refId": "D" }
+      ]
+    },
+
+    {
+      "id": 6,
+      "title": "🕐 Anomalías de Auth en el Tiempo (Rate vs Threshold)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "datasource": "Prometheus",
+      "fieldConfig": {
+        "defaults": { "unit": "percent" },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Umbral 20%" },
+            "properties": [{ "id": "custom.lineStyle", "value": { "dash": [10, 10], "fill": "dash" } }, { "id": "color", "value": { "fixedColor": "red", "mode": "fixed" } }]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(auth_requests_total{status=\"401\"}[5m])) / sum(rate(auth_requests_total[5m])) * 100 or vector(0)",
+          "legendFormat": "Auth Failure Rate %",
+          "refId": "A"
+        },
+        {
+          "expr": "vector(20)",
+          "legendFormat": "Umbral 20%",
+          "refId": "B"
+        }
+      ]
+    },
+
+    {
+      "id": 7,
+      "title": "📋 Logs de Seguridad (Loki — errores de auth)",
+      "type": "logs",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 20 },
+      "datasource": "Loki",
+      "options": { "dedupStrategy": "none", "enableLogDetails": true, "prettifyLogMessage": true, "showTime": true, "sortOrder": "Descending" },
+      "targets": [
+        {
+          "expr": "{service=\"auth-service\"} |= \"fallida\" or {service=\"auth-service\"} |= \"failed\" or {service=\"api-gateway\"} |= \"401\"",
+          "legendFormat": "Auth Errors",
+          "refId": "A"
+        }
+      ]
+    }
+
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["security"],
+  "time": { "from": "now-6h", "to": "now" },
+  "timezone": "browser",
+  "title": "Security Dashboard",
+  "uid": "security",
+  "version": 1
+}

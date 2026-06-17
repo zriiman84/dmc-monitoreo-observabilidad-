@@ -1,0 +1,26 @@
+# requirements.txt — Dependencias comunes a los 3 microservicios
+
+# Framework web
+flask==3.0.3
+
+# Cliente HTTP (usado por api-gateway para llamar a auth y data)
+requests==2.31.0
+
+# Prometheus client — expone /metrics en formato text/plain
+prometheus-client==0.20.0
+
+# ── OpenTelemetry: core ──────────────────────────────────────
+opentelemetry-api==1.24.0
+opentelemetry-sdk==1.24.0
+
+# Exportador OTLP/HTTP → Jaeger (reemplaza al jaeger-thrift que
+# fue deprecado; Jaeger 1.35+ acepta OTLP nativo en puerto 4318)
+opentelemetry-exporter-otlp-proto-http==1.24.0
+
+# Instrumentación automática de Flask
+opentelemetry-instrumentation-flask==0.45b0
+
+# Instrumentación automática de requests
+# NOTA: debe instalarse explícitamente aunque venga como dependencia
+# transitiva; sin esto el import falla en algunas versiones
+opentelemetry-instrumentation-requests==0.45b0

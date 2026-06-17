@@ -1,0 +1,304 @@
+# alert-rules.yml — Reglas de Prometheus
+#
+# Contiene:
+#   Grupo 1: recording_rules     — pre-cómputo de expresiones costosas
+#   Grupo 2: microservices_alerts — alertas específicas de los 3 servicios
+#   Grupo 3: infrastructure_alerts — CPU, memoria, disco (node_exporter)
+#   Grupo 4: availability_alerts — targets caídos, scrape lento
+#
+# Las recording rules se ejecutan con evaluation_interval (15s).
+# El resultado se almacena como una nueva serie con el nombre 'record:'.
+# ─────────────────────────────────────────────────────────────
+
+groups:
+
+  # ═══════════════════════════════════════════════════════════
+  # GRUPO 1: Recording Rules
+  # Pre-computan expresiones usadas frecuentemente en dashboards
+  # y en las propias alertas, reduciendo la carga de queries.
+  # Convención de nombres: <nivel>:<métrica>:<operación>
+  # ═══════════════════════════════════════════════════════════
+  - name: recording_rules
+    interval: 15s
+    rules:
+
+      # ── Recording Rule 1: Tasa de requests del gateway (ventana 5m) ──
+      # Utilizada en dashboards de tráfico y en la alerta LowThroughput
+      - record: job:gateway_requests_total:rate5m
+        expr: |
+          rate(gateway_requests_total[5m])
+
+      # ── Recording Rule 2: Tasa de errores del gateway (porcentaje) ──
+      # Usada en la alerta HighErrorRate y en paneles de estado
+      - record: job:gateway_error_rate:ratio5m
+        expr: |
+          (
+            sum(rate(gateway_requests_total{status=~"5.."}[5m])) or vector(0)
+          )
+          /
+          (
+            sum(rate(gateway_requests_total[5m])) > 0
+          )
+
+      # ── Recording Rule 3: Latencia p95 del gateway (ventana 5m) ──
+      # Usada en la alerta HighLatency y en el panel Gauge de latencia
+      - record: job:gateway_latency_p95:histogram_quantile5m
+        expr: |
+          histogram_quantile(
+            0.95,
+            rate(gateway_request_duration_seconds_bucket[5m])
+          )
+
+      # ── Recording Rule 4: Tasa de fallos de auth (ratio) ──
+      # Usada en el dashboard de Seguridad
+      - record: job:auth_failure_rate:ratio5m
+        expr: |
+          (
+            sum(rate(auth_requests_total{status="401"}[5m])) or vector(0)
+          )
+          /
+          (
+            sum(rate(auth_requests_total[5m])) > 0
+          )
+
+      # ── Recording Rule 5: CPU promedio del host (ventana 5m) ──
+      # Usada en alerta HighCPU y panel de saturación
+      - record: instance:node_cpu_usage:avg5m
+        expr: |
+          100 - (
+            avg by(instance) (
+              rate(node_cpu_seconds_total{mode="idle"}[5m])
+            ) * 100
+          )
+
+      # ── Recording Rule 6: Uso de memoria del host (porcentaje) ──
+      - record: instance:node_memory_usage:ratio
+        expr: |
+          (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100
+
+  # ═══════════════════════════════════════════════════════════
+  # GRUPO 2: Alertas de Microservicios
+  # Las 5 alertas requeridas por la guía + adicionales de negocio
+  # ═══════════════════════════════════════════════════════════
+  - name: microservices_alerts
+    interval: 30s
+    rules:
+
+      # ── Alerta 1: High Error Rate (> 1%) ────────────────────
+      # Dispara cuando más del 1 % de los requests del gateway son errores 5xx
+      - alert: HighErrorRate
+        expr: |
+          job:gateway_error_rate:ratio5m * 100 > 1
+        for: 5m
+        labels:
+          severity: warning
+          component: api-gateway
+          team: backend
+        annotations:
+          summary: "Alta tasa de errores en API Gateway"
+          description: >
+            La tasa de errores 5xx está en {{ $value | humanizePercentage }} (umbral: 1%).
+            Instancia: {{ $labels.instance }}.
+          runbook: "Revisar logs del api-gateway con: docker logs api-gateway"
+          dashboard: "http://localhost:3000/d/service-overview"
+
+      # ── Alerta 2: High Latency (p95 > 500ms) ────────────────
+      # Dispara cuando el percentil 95 de la duración de requests supera 500ms
+      - alert: HighLatency
+        expr: |
+          job:gateway_latency_p95:histogram_quantile5m > 0.5
+        for: 5m
+        labels:
+          severity: warning
+          component: api-gateway
+          team: backend
+        annotations:
+          summary: "Latencia elevada en API Gateway"
+          description: >
+            El p95 de latencia es {{ $value | humanizeDuration }} (umbral: 500ms).
+          dashboard: "http://localhost:3000/d/service-overview"
+
+      # ── Alerta 3: Service Down ───────────────────────────────
+      # Dispara cuando cualquiera de los 3 servicios deja de responder al scrape
+      - alert: ServiceDown
+        expr: |
+          up{job=~"api-gateway|auth-service|data-service"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          component: availability
+          team: backend
+        annotations:
+          summary: "Servicio caído: {{ $labels.job }}"
+          description: >
+            El servicio {{ $labels.job }} ({{ $labels.instance }}) no responde al
+            scrape de Prometheus desde hace más de 1 minuto.
+          runbook: "docker compose -f docker-compose-full.yml restart {{ $labels.job }}"
+
+      # ── Alerta 4: Low Throughput (< 10 req/min) ─────────────
+      # Dispara cuando el tráfico cae por debajo del mínimo esperado
+      # (puede indicar que el servicio está caído o hay un problema upstream)
+      - alert: LowThroughput
+        expr: |
+          (
+            sum(job:gateway_requests_total:rate5m) * 60 < 10
+          )
+          and
+          (
+            # Solo alertar si el servicio está activo (evitar alertas redundantes con ServiceDown)
+            up{job="api-gateway"} == 1
+          )
+        for: 5m
+        labels:
+          severity: warning
+          component: api-gateway
+          team: backend
+        annotations:
+          summary: "Throughput bajo en API Gateway"
+          description: >
+            El gateway recibe menos de 10 req/min (actual: {{ $value | humanize }} req/min).
+            Posible problema de tráfico o cliente caído.
+
+      # ── Alerta 5: High Auth Failure Rate (> 20%) ────────────
+      # Dispara cuando muchos tokens son inválidos (posible ataque o bug)
+      - alert: HighAuthFailureRate
+        expr: |
+          job:auth_failure_rate:ratio5m * 100 > 20
+        for: 5m
+        labels:
+          severity: warning
+          component: auth-service
+          team: security
+        annotations:
+          summary: "Alta tasa de fallos de autenticación"
+          description: >
+            El {{ $value | humanizePercentage }} de las validaciones fallan (umbral: 20%).
+            Posible ataque de fuerza bruta o problema con tokens de cliente.
+          dashboard: "http://localhost:3000/d/security"
+
+      # ── Alerta 6: Data Service High Latency ─────────────────
+      - alert: DataServiceHighLatency
+        expr: |
+          histogram_quantile(
+            0.95,
+            rate(data_query_duration_seconds_bucket[5m])
+          ) > 0.4
+        for: 3m
+        labels:
+          severity: warning
+          component: data-service
+          team: backend
+        annotations:
+          summary: "Queries lentas en Data Service"
+          description: >
+            El p95 de duración de queries es {{ $value | humanizeDuration }} (umbral: 400ms).
+
+  # ═══════════════════════════════════════════════════════════
+  # GRUPO 3: Alertas de Infraestructura (Node Exporter)
+  # ═══════════════════════════════════════════════════════════
+  - name: infrastructure_alerts
+    interval: 30s
+    rules:
+
+      # ── Alerta: Alto uso de CPU ──────────────────────────────
+      - alert: HighCPUUsage
+        expr: instance:node_cpu_usage:avg5m > 80
+        for: 2m
+        labels:
+          severity: warning
+          component: cpu
+          team: infrastructure
+        annotations:
+          summary: "CPU alto en {{ $labels.instance }}"
+          description: >
+            El uso de CPU está en {{ $value | humanize }}% (umbral: 80%)
+            durante más de 2 minutos.
+          dashboard: "http://localhost:3000/d/node-exporter"
+
+      # ── Alerta: CPU crítico ──────────────────────────────────
+      - alert: CriticalCPUUsage
+        expr: instance:node_cpu_usage:avg5m > 95
+        for: 1m
+        labels:
+          severity: critical
+          component: cpu
+          team: infrastructure
+        annotations:
+          summary: "🔥 CPU CRÍTICO en {{ $labels.instance }}"
+          description: >
+            CPU en {{ $value | humanize }}%. Acción inmediata requerida.
+
+      # ── Alerta: Alta memoria ────────────────────────────────
+      - alert: HighMemoryUsage
+        expr: instance:node_memory_usage:ratio > 85
+        for: 5m
+        labels:
+          severity: warning
+          component: memory
+        annotations:
+          summary: "Memoria alta en {{ $labels.instance }}"
+          description: "Uso de memoria en {{ $value | humanize }}%"
+
+      # ── Alerta: Poco espacio en disco ────────────────────────
+      - alert: DiskSpaceLow
+        expr: |
+          (
+            node_filesystem_avail_bytes{fstype!~"tmpfs|fuse.lxcfs|squashfs|vfat"}
+            / node_filesystem_size_bytes
+          ) * 100 < 20
+        for: 10m
+        labels:
+          severity: warning
+          component: disk
+        annotations:
+          summary: "Espacio en disco bajo en {{ $labels.instance }}"
+          description: >
+            La partición {{ $labels.mountpoint }} tiene solo
+            {{ $value | humanize }}% libre.
+
+      # ── Alerta: Disco crítico ────────────────────────────────
+      - alert: DiskSpaceCritical
+        expr: |
+          (
+            node_filesystem_avail_bytes{fstype!~"tmpfs|fuse.lxcfs|squashfs|vfat"}
+            / node_filesystem_size_bytes
+          ) * 100 < 10
+        for: 5m
+        labels:
+          severity: critical
+          component: disk
+        annotations:
+          summary: "🔥 DISCO CRÍTICO en {{ $labels.instance }}"
+          description: >
+            Partición {{ $labels.mountpoint }} en {{ $value | humanize }}% libre.
+
+  # ═══════════════════════════════════════════════════════════
+  # GRUPO 4: Alertas de Disponibilidad
+  # ═══════════════════════════════════════════════════════════
+  - name: availability_alerts
+    interval: 30s
+    rules:
+
+      # ── Alerta: Target caído (cualquier job) ─────────────────
+      - alert: TargetDown
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: critical
+          component: availability
+        annotations:
+          summary: "Target {{ $labels.job }}/{{ $labels.instance }} está DOWN"
+          description: >
+            El target no responde al scraping desde hace más de 1 minuto.
+
+      # ── Alerta: Scrape de Prometheus lento ───────────────────
+      - alert: PrometheusScrapeSlow
+        expr: prometheus_target_interval_length_seconds{quantile="0.9"} > 60
+        for: 5m
+        labels:
+          severity: warning
+          component: prometheus
+        annotations:
+          summary: "Scraping lento en Prometheus"
+          description: >
+            El scraping está tardando más de 60s (actual: {{ $value }}s).

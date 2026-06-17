@@ -1,0 +1,113 @@
+# promtail-config.yml — Agente Promtail
+#
+# Promtail recolecta logs de los contenedores Docker y los envía a Loki.
+# Estrategia:
+#   1. Descubre contenedores via Docker socket
+#   2. Lee sus logs desde /var/lib/docker/containers/<id>/*.log
+#   3. Parsea el formato JSON de Docker para extraer el mensaje real
+#   4. Añade labels de servicio para filtrar en Grafana/Loki
+# ─────────────────────────────────────────────────────────────
+
+server:
+  # Puerto HTTP de Promtail (útil para health checks y métricas internas)
+  http_listen_port: 9080
+  grpc_listen_port: 0   # Sin gRPC
+
+# Archivo de posiciones: Promtail recuerda hasta dónde leyó cada archivo de log
+# Importante: si se pierde este archivo, Promtail re-envía todos los logs
+positions:
+  filename: /tmp/positions.yaml
+
+# ── Destino: Loki ─────────────────────────────────────────────
+clients:
+  - url: http://loki:3100/loki/api/v1/push
+    # Timeout para envío de batches a Loki
+    timeout: 10s
+    # Reintento en caso de error de red
+    backoff_config:
+      min_period: 500ms
+      max_period: 5m
+      max_retries: 10
+
+# ── Configuraciones de scrape ─────────────────────────────────
+scrape_configs:
+
+  # ── Job 1: Logs del sistema del host (archivos en /var/log) ──
+  - job_name: system
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: varlogs
+          host: docker-host
+          # __path__ es especial: indica el glob de archivos a leer
+          __path__: /var/log/*.log
+
+  # ── Job 2: Logs de los contenedores Docker ───────────────────
+  # Promtail descubre contenedores vía Docker socket y lee sus
+  # archivos de log en /var/lib/docker/containers/
+  - job_name: docker-containers
+    docker_sd_configs:
+      # Socket Docker (montado en docker-compose-full.yml)
+      - host: unix:///var/run/docker.sock
+        # Actualizar lista de contenedores cada 5 segundos
+        refresh_interval: 5s
+
+    # Reglas de relabeling: transforman los labels del contenedor
+    # en labels de Loki legibles
+    relabel_configs:
+
+      # Usar el nombre del contenedor como label 'container'
+      - source_labels: ['__meta_docker_container_name']
+        regex: '/(.*)'            # El nombre viene con / al inicio
+        target_label: 'container'
+
+      # Usar la imagen Docker como label 'image'
+      - source_labels: ['__meta_docker_container_image']
+        target_label: 'image'
+
+      # Usar el label Docker 'service' (definido en docker-compose-full.yml)
+      # como label 'service' en Loki
+      - source_labels: ['__meta_docker_container_label_service']
+        target_label: 'service'
+
+      # Construir la ruta del archivo de log del contenedor
+      # Formato: /var/lib/docker/containers/<container_id>/<container_id>-json.log
+      - source_labels: ['__meta_docker_container_id']
+        target_label: '__path__'
+        replacement: '/var/lib/docker/containers/$1/$1-json.log'
+
+    # Parseo del log: Docker almacena cada línea como JSON
+    # {"log":"mensaje\n","stream":"stdout","time":"2024..."}
+    pipeline_stages:
+
+      # Etapa 1: parsear el JSON externo de Docker
+      - json:
+          expressions:
+            output: log      # El mensaje real está en el campo "log"
+            stream: stream   # stdout o stderr
+            timestamp: time  # Timestamp ISO 8601
+
+      # Etapa 2: intentar parsear el mensaje como JSON estructurado
+      # (nuestros servicios emiten logs en JSON)
+      - json:
+          expressions:
+            level:      level
+            msg:        message
+            request_id: request_id
+            svc:        service
+          source: output
+
+      # Etapa 3: usar el timestamp del log original (no el de llegada)
+      - timestamp:
+          source: timestamp
+          format: RFC3339Nano
+
+      # Etapa 4: añadir el nivel de log como label Loki (permite filtrar)
+      - labels:
+          level:
+          stream:
+
+      # Etapa 5: reemplazar la línea de log con el mensaje limpio
+      - output:
+          source: output

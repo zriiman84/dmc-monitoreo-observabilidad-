@@ -1,0 +1,101 @@
+# prometheus.yml — Configuración central de Prometheus
+#
+# Estructura:
+#   1. Global           — intervalos por defecto y labels externos
+#   2. Alerting         — dirección del AlertManager
+#   3. Rule files       — archivos de reglas (alertas + recording rules)
+#   4. Scrape configs   — trabajos de recolección de métricas
+# ─────────────────────────────────────────────────────────────
+
+# ── 1. Configuración Global ───────────────────────────────────
+global:
+  # Frecuencia con la que Prometheus raspa cada target
+  scrape_interval: 15s
+
+  # Frecuencia con la que evalúa las reglas de alertas y recording rules
+  evaluation_interval: 15s
+
+  # Timeout máximo para un scrape individual
+  scrape_timeout: 10s
+
+  # Labels que se adjuntan a TODAS las métricas enviadas desde este Prometheus
+  # (visibles en series de tiempo, federación y remote_write)
+  external_labels:
+    monitor: 'prometheus-lab'
+    environment: 'development'
+
+# ── 2. Alerting — Dirección del AlertManager ──────────────────
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            # Nombre de servicio Docker del AlertManager
+            - alertmanager:9093
+
+# ── 3. Rule Files ─────────────────────────────────────────────
+# Prometheus carga estos archivos al iniciar y cuando se recarga la config.
+# Contienen tanto alertas (alert:) como recording rules (record:).
+rule_files:
+  - "alert-rules.yml"
+
+# ── 4. Scrape Configs ─────────────────────────────────────────
+# Cada job_name define un grupo de targets a raspar.
+scrape_configs:
+
+  # ── Job 1: Prometheus se monitorea a sí mismo ──────────────
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+        labels:
+          instance: 'prometheus-server'
+          team: 'infrastructure'
+
+  # ── Job 2: Node Exporter — métricas de sistema del host ────
+  - job_name: 'node_exporter'
+    static_configs:
+      - targets: ['node-exporter:9100']
+        labels:
+          instance: 'lab-node'
+          role: 'monitoring-target'
+
+  # ── Job 3: AlertManager ─────────────────────────────────────
+  - job_name: 'alertmanager'
+    static_configs:
+      - targets: ['alertmanager:9093']
+        labels:
+          instance: 'alertmanager-server'
+
+  # ── Job 4: API Gateway (microservicio Python) ───────────────
+  - job_name: 'api-gateway'
+    # Frecuencia más alta para este servicio (captura picos de tráfico)
+    scrape_interval: 10s
+    static_configs:
+      - targets: ['api-gateway:5000']
+        labels:
+          app: 'api-gateway'
+          tier: 'frontend'
+          environment: 'dev'
+    # Mapeo de métricas: el path /metrics es el default, se deja explícito
+    metrics_path: '/metrics'
+
+  # ── Job 5: Auth Service ─────────────────────────────────────
+  - job_name: 'auth-service'
+    scrape_interval: 10s
+    static_configs:
+      - targets: ['auth-service:5001']
+        labels:
+          app: 'auth-service'
+          tier: 'backend'
+          environment: 'dev'
+    metrics_path: '/metrics'
+
+  # ── Job 6: Data Service ─────────────────────────────────────
+  - job_name: 'data-service'
+    scrape_interval: 10s
+    static_configs:
+      - targets: ['data-service:5002']
+        labels:
+          app: 'data-service'
+          tier: 'backend'
+          environment: 'dev'
+    metrics_path: '/metrics'

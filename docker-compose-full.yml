@@ -1,0 +1,354 @@
+version: '3.8'
+
+# ═══════════════════════════════════════════════════════════════════
+# docker-compose-full.yml — Stack completo de Observabilidad
+#
+# Servicios incluidos:
+#   Microservicios de la app:
+#     - api-gateway    (puerto 5000)
+#     - auth-service   (puerto 5001)
+#     - data-service   (puerto 5002)
+#
+#   Observabilidad — Métricas:
+#     - prometheus     (puerto 9090)
+#     - node-exporter  (puerto 9100)
+#     - alertmanager   (puerto 9093)
+#
+#   Observabilidad — Logs:
+#     - loki           (puerto 3100)
+#     - promtail       (sin puerto público — lee /var/log y logs de contenedores)
+#
+#   Observabilidad — Trazas:
+#     - jaeger         (puerto 16686 UI, 6831 UDP agent)
+#
+#   Visualización:
+#     - grafana        (puerto 3000)
+#
+# Cómo levantar:
+#   docker compose -f docker-compose-full.yml up --build -d
+# ═══════════════════════════════════════════════════════════════════
+
+services:
+
+  # ─────────────────────────────────────────────────────────────
+  # MICROSERVICIOS DE LA APLICACIÓN
+  # ─────────────────────────────────────────────────────────────
+
+  api-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        SERVICE: api-gateway
+        PORT: 5000
+    container_name: api-gateway
+    hostname: api-gateway
+    ports:
+      - "5000:5000"
+    environment:
+      # URLs de los servicios internos (nombres de servicio Docker)
+      - AUTH_SERVICE_URL=http://auth-service:5001
+      - DATA_SERVICE_URL=http://data-service:5002
+      # Host del agente Jaeger para enviar trazas
+      - JAEGER_HOST=jaeger
+    depends_on:
+      - auth-service
+      - data-service
+      - jaeger
+    restart: unless-stopped
+    networks:
+      - monitoring
+    # Los logs de stdout son recogidos por Promtail mediante el driver de logging
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+        labels: "service"
+    labels:
+      service: "api-gateway"
+
+  auth-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        SERVICE: auth-service
+        PORT: 5001
+    container_name: auth-service
+    hostname: auth-service
+    ports:
+      - "5001:5001"
+    environment:
+      - JAEGER_HOST=jaeger
+    depends_on:
+      - jaeger
+    restart: unless-stopped
+    networks:
+      - monitoring
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    labels:
+      service: "auth-service"
+
+  data-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        SERVICE: data-service
+        PORT: 5002
+    container_name: data-service
+    hostname: data-service
+    ports:
+      - "5002:5002"
+    environment:
+      - JAEGER_HOST=jaeger
+    depends_on:
+      - jaeger
+    restart: unless-stopped
+    networks:
+      - monitoring
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    labels:
+      service: "data-service"
+
+  # ─────────────────────────────────────────────────────────────
+  # PROMETHEUS — Recolección y almacenamiento de métricas
+  # ─────────────────────────────────────────────────────────────
+
+  prometheus:
+    image: prom/prometheus:v2.51.0
+    container_name: prometheus
+    hostname: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      # Configuración principal (scrape jobs, alertas, reglas)
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # Reglas de alertas y recording rules
+      - ./alert-rules.yml:/etc/prometheus/alert-rules.yml:ro
+      # Volumen persistente para datos TSDB
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      # Retención de datos: 30 días
+      - '--storage.tsdb.retention.time=30d'
+      # Habilita el endpoint /-/reload para recarga en caliente
+      - '--web.enable-lifecycle'
+      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
+      - '--web.console.templates=/usr/share/prometheus/consoles'
+    restart: unless-stopped
+    networks:
+      - monitoring
+    depends_on:
+      - api-gateway
+      - auth-service
+      - data-service
+      - node-exporter
+      - alertmanager
+
+  # ─────────────────────────────────────────────────────────────
+  # NODE EXPORTER — Métricas de CPU, memoria, disco del host
+  # ─────────────────────────────────────────────────────────────
+
+  node-exporter:
+    image: prom/node-exporter:v1.7.0
+    container_name: node_exporter
+    hostname: node_exporter
+    ports:
+      - "9100:9100"
+    command:
+      - '--path.procfs=/host/proc'
+      - '--path.sysfs=/host/sys'
+      - '--path.rootfs=/rootfs'
+      # Excluir filesystems virtuales del scrape
+      - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
+    volumes:
+      # Montar sistema de archivos del host en modo read-only
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+    restart: unless-stopped
+    networks:
+      - monitoring
+
+  # ─────────────────────────────────────────────────────────────
+  # ALERTMANAGER — Enrutamiento y envío de alertas
+  # ─────────────────────────────────────────────────────────────
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: alertmanager
+    hostname: alertmanager
+    ports:
+      - "9093:9093"
+    volumes:
+      - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager-data:/alertmanager
+    command:
+      - '--config.file=/etc/alertmanager/alertmanager.yml'
+      - '--storage.path=/alertmanager'
+      # URL pública del alertmanager (aparece en los links de las alertas)
+      - '--web.external-url=http://localhost:9093'
+    restart: unless-stopped
+    networks:
+      - monitoring
+
+  # ─────────────────────────────────────────────────────────────
+  # LOKI — Almacenamiento y consulta de logs
+  # ─────────────────────────────────────────────────────────────
+
+  loki:
+    image: grafana/loki:2.9.0
+    container_name: loki
+    hostname: loki
+    ports:
+      - "3100:3100"
+    # Usa la configuración local simplificada (suficiente para lab)
+    command: -config.file=/etc/loki/local-config.yaml
+    volumes:
+      - loki-data:/loki
+    restart: unless-stopped
+    networks:
+      - monitoring
+
+  # ─────────────────────────────────────────────────────────────
+  # PROMTAIL — Agente que recolecta logs y los envía a Loki
+  # ─────────────────────────────────────────────────────────────
+
+  promtail:
+    image: grafana/promtail:2.9.0
+    container_name: promtail
+    hostname: promtail
+    volumes:
+      - ./promtail-config.yml:/etc/promtail/config.yml:ro
+      # Lee logs del sistema del host
+      - /var/log:/var/log:ro
+      # Lee logs de contenedores Docker (archivo JSON por contenedor)
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      # Socket Docker para descubrir contenedores automáticamente
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: -config.file=/etc/promtail/config.yml
+    restart: unless-stopped
+    networks:
+      - monitoring
+    depends_on:
+      - loki
+
+  # ─────────────────────────────────────────────────────────────
+  # JAEGER — Tracing distribuido end-to-end
+  # ─────────────────────────────────────────────────────────────
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.55
+    container_name: jaeger
+    hostname: jaeger
+    ports:
+      # UDP — receptor de spans via Jaeger Thrift compact (OpenTelemetry SDK)
+      - "6831:6831/udp"
+      # UDP — receptor de spans via Jaeger Thrift binary
+      - "6832:6832/udp"
+      # HTTP — configuración dinámica de sampling
+      - "5778:5778"
+      # HTTP — Jaeger UI (abrir en el navegador)
+      - "16686:16686"
+      # HTTP — receptor de spans via Jaeger Thrift
+      - "14268:14268"
+      # gRPC — receptor de spans via OTLP/gRPC
+      - "14250:14250"
+      # HTTP — receptor de spans via OTLP/HTTP (usado por los microservicios)
+      - "4318:4318"
+      # HTTP — receptor de spans via Zipkin (compatibilidad)
+      - "9411:9411"
+    environment:
+      - COLLECTOR_ZIPKIN_HOST_PORT=:9411
+      # Almacenamiento en memoria (suficiente para laboratorio)
+      - SPAN_STORAGE_TYPE=memory
+      # Habilitar receptor OTLP/HTTP en puerto 4318
+      - COLLECTOR_OTLP_ENABLED=true
+    restart: unless-stopped
+    networks:
+      - monitoring
+
+  # ─────────────────────────────────────────────────────────────
+  # GRAFANA — Visualización: dashboards, alertas, exploración
+  # ─────────────────────────────────────────────────────────────
+
+  grafana:
+    image: grafana/grafana:10.4.0
+    container_name: grafana
+    hostname: grafana
+    ports:
+      - "3000:3000"
+    environment:
+      # Credenciales de administrador
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+      # Habilitar Jaeger como datasource de trazas
+      - GF_FEATURE_TOGGLES_ENABLE=traceToMetrics
+      # URL pública de Grafana (usada en links de alertas)
+      - GF_SERVER_ROOT_URL=http://localhost:3000
+    volumes:
+      - grafana-data:/var/lib/grafana
+      # Provisioning: datasources y dashboards precargados
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    restart: unless-stopped
+    networks:
+      - monitoring
+    depends_on:
+      - prometheus
+      - loki
+      - jaeger
+
+# ─────────────────────────────────────────────────────────────
+# GENERADOR DE TRÁFICO — Opcional, para poblar métricas
+# ─────────────────────────────────────────────────────────────
+# Descomenta este servicio para generar tráfico continuo
+# automáticamente sin necesidad de ejecutar el script bash.
+
+#  traffic-generator:
+#    image: curlimages/curl:latest
+#    container_name: traffic-generator
+#    entrypoint: >
+#      sh -c "while true; do
+#        curl -s http://api-gateway:5000/api/data > /dev/null;
+#        curl -s http://api-gateway:5000/health > /dev/null;
+#        sleep 1;
+#      done"
+#    networks:
+#      - monitoring
+#    depends_on:
+#      - api-gateway
+
+# ─────────────────────────────────────────────────────────────
+# REDES
+# ─────────────────────────────────────────────────────────────
+
+networks:
+  monitoring:
+    driver: bridge
+    name: monitoring
+
+# ─────────────────────────────────────────────────────────────
+# VOLÚMENES PERSISTENTES
+# ─────────────────────────────────────────────────────────────
+
+volumes:
+  prometheus-data:
+    name: prometheus-data
+  alertmanager-data:
+    name: alertmanager-data
+  grafana-data:
+    name: grafana-data
+  loki-data:
+    name: loki-data

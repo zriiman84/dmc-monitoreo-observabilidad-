@@ -1,0 +1,177 @@
+# alertmanager.yml — Configuración de AlertManager
+#
+# Flujo de una alerta:
+#   Prometheus evalúa regla → dispara alerta → AlertManager recibe →
+#   aplica routing → agrupa → silencia/inhibe → envía a receiver
+#
+# Para activar Slack:
+#   1. Crea un Incoming Webhook en tu workspace de Slack
+#   2. Reemplaza SLACK_WEBHOOK_URL con la URL del webhook
+#   3. Ajusta el channel (#alertas)
+#
+# Para activar Email:
+#   1. Rellena los campos smtp_* con tu configuración
+#   2. Reemplaza la dirección de destino en email_configs
+# ─────────────────────────────────────────────────────────────
+
+global:
+  # Tiempo que espera AlertManager antes de marcar una alerta como resuelta
+  # si deja de recibir notificaciones de Prometheus
+  resolve_timeout: 5m
+
+  # ── SMTP (Email) — configuración global ───────────────────
+  # Descomenta y completa para activar notificaciones por email
+  # smtp_smarthost: 'smtp.gmail.com:587'
+  # smtp_from: 'alertmanager@midominio.com'
+  # smtp_auth_username: 'alertmanager@midominio.com'
+  # smtp_auth_password: 'TU_APP_PASSWORD'   # NO usar la contraseña real, usar App Password
+  # smtp_require_tls: true
+
+  # ── Slack — URL del webhook global ────────────────────────
+  # Descomenta para usar Slack como canal global
+  # slack_api_url: 'https://hooks.slack.com/services/TU/WEBHOOK/URL'
+
+# Plantillas de notificación personalizadas
+# (archivos .tmpl opcionales para mensajes más ricos)
+templates:
+  - '/etc/alertmanager/*.tmpl'
+
+# ─────────────────────────────────────────────────────────────
+# ROUTING — Árbol de rutas para clasificar alertas
+# ─────────────────────────────────────────────────────────────
+route:
+  # Receptor por defecto si ninguna ruta específica coincide
+  receiver: 'default-receiver'
+
+  # Agrupar alertas que lleguen juntas para evitar spam
+  # (se envían en un único mensaje si comparten estos labels)
+  group_by: ['alertname', 'job', 'severity']
+
+  # Esperar hasta 30s antes de enviar el primer mensaje del grupo
+  # (permite que lleguen más alertas del mismo grupo)
+  group_wait: 30s
+
+  # Esperar 5m antes de enviar alertas adicionales del mismo grupo activo
+  group_interval: 5m
+
+  # Reenviar la notificación cada 3h si la alerta sigue activa
+  repeat_interval: 3h
+
+  # ── Rutas específicas (se evalúan en orden) ───────────────
+  routes:
+
+    # Alertas críticas → enviar inmediatamente, re-notificar cada 30m
+    - match:
+        severity: critical
+      receiver: 'critical-receiver'
+      group_wait: 5s            # Sin espera para críticos
+      repeat_interval: 30m      # Re-notificar frecuentemente
+
+    # Alertas de seguridad → canal dedicado
+    - match:
+        team: security
+      receiver: 'security-receiver'
+      group_wait: 10s
+      repeat_interval: 1h
+
+    # Alertas de infraestructura → canal de ops
+    - match:
+        team: infrastructure
+      receiver: 'infrastructure-receiver'
+      group_wait: 30s
+      repeat_interval: 2h
+
+    # Alertas de warning de backend → canal normal
+    - match:
+        severity: warning
+      receiver: 'warning-receiver'
+      group_wait: 30s
+      repeat_interval: 2h
+
+# ─────────────────────────────────────────────────────────────
+# RECEIVERS — Canales de notificación
+# ─────────────────────────────────────────────────────────────
+receivers:
+
+  # ── Receptor por defecto (solo loguea, no envía) ──────────
+  - name: 'default-receiver'
+    # Sin configuración = no envía nada, útil para desarrollo
+
+  # ── Receptor para alertas críticas ────────────────────────
+  - name: 'critical-receiver'
+    # Slack: descomenta y completa la URL de webhook
+    # slack_configs:
+    #   - api_url: 'https://hooks.slack.com/services/TU/WEBHOOK/URL'
+    #     channel: '#alertas-criticas'
+    #     send_resolved: true
+    #     icon_emoji: ':fire:'
+    #     title: '🔥 ALERTA CRÍTICA: {{ .GroupLabels.alertname }}'
+    #     text: |
+    #       *Severidad:* {{ .CommonLabels.severity }}
+    #       *Servicio:* {{ .CommonLabels.job }}
+    #       {{ range .Alerts }}
+    #         *Descripción:* {{ .Annotations.description }}
+    #       {{ end }}
+
+    # Email: descomenta y completa
+    # email_configs:
+    #   - to: 'oncall@midominio.com'
+    #     subject: '[CRÍTICO] {{ .GroupLabels.alertname }}'
+    #     send_resolved: true
+
+    # Webhook genérico (funciona con n8n, Make, etc.)
+    webhook_configs:
+      - url: 'http://localhost:5001/webhook/critical'  # Reemplaza con tu endpoint
+        send_resolved: true
+
+  # ── Receptor para alertas de seguridad ────────────────────
+  - name: 'security-receiver'
+    # slack_configs:
+    #   - channel: '#seguridad'
+    #     api_url: 'https://hooks.slack.com/services/TU/WEBHOOK/URL'
+    #     send_resolved: true
+    #     title: '🔐 Alerta de Seguridad: {{ .GroupLabels.alertname }}'
+    webhook_configs:
+      - url: 'http://localhost:5001/webhook/security'
+        send_resolved: true
+
+  # ── Receptor para alertas de infraestructura ──────────────
+  - name: 'infrastructure-receiver'
+    webhook_configs:
+      - url: 'http://localhost:5001/webhook/infrastructure'
+        send_resolved: true
+
+  # ── Receptor para alertas de warning ──────────────────────
+  - name: 'warning-receiver'
+    webhook_configs:
+      - url: 'http://localhost:5001/webhook/warning'
+        send_resolved: false  # No notificar al resolver warnings menores
+
+# ─────────────────────────────────────────────────────────────
+# INHIBITION RULES — Supresión de alertas redundantes
+# ─────────────────────────────────────────────────────────────
+inhibit_rules:
+  # Si hay alerta crítica de CPU, suprimir el warning de CPU del mismo host
+  - source_match:
+      severity: 'critical'
+      component: 'cpu'
+    target_match:
+      severity: 'warning'
+      component: 'cpu'
+    equal: ['instance']
+
+  # Si un servicio está DOWN (ServiceDown), suprimir las alertas de
+  # latencia y error rate del mismo servicio (son síntomas del mismo problema)
+  - source_match:
+      alertname: 'ServiceDown'
+    target_match_re:
+      alertname: 'HighLatency|HighErrorRate'
+    equal: ['job']
+
+  # Si un target está completamente caído (TargetDown), suprimir
+  # todas las alertas de ese job
+  - source_match:
+      alertname: 'TargetDown'
+    target_match:
+      severity: 'warning'
+    equal: ['job']

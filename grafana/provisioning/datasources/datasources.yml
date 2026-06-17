@@ -1,0 +1,50 @@
+# grafana/provisioning/datasources/datasources.yml
+#
+# Grafana carga automáticamente este archivo al iniciar.
+# Configura los 3 datasources principales:
+#   - Prometheus (métricas)
+#   - Loki       (logs)
+#   - Jaeger     (trazas)
+# ─────────────────────────────────────────────────────────────
+
+apiVersion: 1
+
+datasources:
+
+  # ── Prometheus — fuente de métricas principal ─────────────
+  - name: Prometheus
+    type: prometheus
+    access: proxy          # Grafana llama a Prometheus internamente (no el browser)
+    url: http://prometheus:9090
+    isDefault: true        # Datasource por defecto en nuevos paneles
+    jsonData:
+      # Intervalo de scrape para que Grafana use el step correcto en gráficos
+      timeInterval: '15s'
+      # Habilita el soporte de ejemplares (Exemplars) para correlación métricas→trazas
+      exemplarTraceIdDestinations:
+        - name: traceID
+          datasourceUid: jaeger
+    editable: true
+
+  # ── Loki — fuente de logs ─────────────────────────────────
+  - name: Loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    jsonData:
+      # Correlación logs → trazas: cuando un log tiene un traceID,
+      # Grafana muestra un link directo al trace en Jaeger
+      derivedFields:
+        - datasourceUid: jaeger
+          matcherRegex: '"trace_id":"(\w+)"'
+          name: TraceID
+          url: '$${__value.raw}'
+    editable: true
+
+  # ── Jaeger — fuente de trazas ─────────────────────────────
+  - name: Jaeger
+    type: jaeger
+    uid: jaeger             # UID fijo: referenciado desde Prometheus y Loki
+    access: proxy
+    url: http://jaeger:16686
+    editable: true
