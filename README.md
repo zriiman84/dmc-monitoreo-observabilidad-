@@ -460,12 +460,20 @@ receivers:
   - name: 'critical-receiver'
     email_configs:
       - to: 'destino@dominio.com'
+        headers:
+          Subject: '[CRÍTICO] {{ .GroupLabels.alertname }}'
         send_resolved: true
+```
+
+3. Recargar la config:
+```bash
+curl -X POST http://localhost:9093/-/reload
 ```
 
 ### Verificar alertas en Prometheus
 
-Ir a http://localhost:9090/alerts — verás las alertas definidas y su estado.
+- Ir a http://localhost:9090/alerts — verás las alertas definidas y su estado.
+- En caso se haya configurado el EMAIL, deberá enviarse correos con las alertas, desde y para las cuentas configuradas en alertmanager.yml
 
 ---
 
@@ -567,6 +575,8 @@ docker compose -f docker-compose-full.yml down -v
 
 ### ¿Cómo detectarías un problema de performance?
 
+Podemos aplicar distintos criterios para el mismo propósito:
+
 1. En Grafana → Dashboard "Service Overview": buscar spike en el panel **Latencia p95** o caída en **Request Rate**
 2. En Jaeger: buscar trazas con duración elevada, identificar qué span es el más lento (ej: `db-join` tarda 800ms)
 3. En Prometheus: query `histogram_quantile(0.99, rate(gateway_request_duration_seconds_bucket[5m]))` para ver el p99
@@ -574,37 +584,70 @@ docker compose -f docker-compose-full.yml down -v
 
 ### ¿Latencia vs Error Rate?
 
-Depende del contexto. En servicios de pago, **error rate** es más crítico (cada error puede ser dinero perdido). En servicios de contenido, **latencia** importa más porque afecta directamente la experiencia de usuario. En general: **error rate** para disponibilidad, **latencia** para calidad.
+Depende del contexto. En servicios de pago, **error rate** es más crítico (cada error puede ser dinero perdido porque implica pérdida de continuidad del Negocio). En servicios de contenido, **latencia** importa más porque afecta directamente la experiencia de usuario y con time-outs altos, puede ocasionar un error.
+En general: **error rate** para disponibilidad, **latencia** para calidad.
 
 ### ¿Cómo escalar a 10,000 req/s?
 
-- Horizontalmente: múltiples réplicas de cada servicio (Kubernetes + HPA)
-- Load balancer (NGINX, Traefik) delante del API Gateway
+Podemos aplicar una serie de acciones:
+
+- Horizontalmente: Escalamiento horizontal múltiples réplicas de cada servicio (AKS por ejemplo).
+- Load balancer: Incluyendo un Load balancer delante del API Gateway
 - Cache en Auth Service (Redis) para no validar cada token contra DB
 - Prometheus con Thanos o Cortex para escalar el almacenamiento de métricas
 - Loki con S3 backend en lugar de almacenamiento local
 
 ### ¿Vulnerabilidades identificadas?
 
-1. `alertmanager.yml` tiene URLs de webhook hardcodeadas (use variables de entorno)
-2. Las contraseñas de Grafana son `admin/admin` (cambiar en producción)
+1. `alertmanager.yml` tiene URLs de webhook hardcodeadas. Se recomienda usar variables de entorno. También se puede incluir este archivo en el .gitignore para que no se envíe en el repositorio de github.
+2. Las contraseñas de Grafana son `admin/admin` (cambiar en producción). La aplicación nos piden cambiar contraseña en el primer login.
 3. `GF_AUTH_ANONYMOUS_ENABLED=true` en docker-compose-full.yml original (ya corregido)
 4. Los servicios corren como root dentro del contenedor (añadir `USER nonroot` en Dockerfile)
-5. Las dependencias de OpenTelemetry pueden tener CVEs en versiones específicas (ejecutar `pip-audit`)
+5. Las dependencias de OpenTelemetry pueden tener CVEs en versiones específicas (ejecutar `pip-audit`). Esto se vio evidenciado en las pruebas y se realizó un plan de Remediación, actualizando el archivo `requirements.txt` actualizando las versiones de flask y requests.
 
 ### ¿Cómo implementar Circuit Breaker?
 
-Usando la librería `pybreaker` en Python:
+Usando la librería `pybreaker` en Python. Se implementan en el archivo `api-gateway.py` únicamente, porque es el único servicio que hace llamadas a otros servicios (Auth y Data).
+En el API Gateway, envolver las llamadas a Auth y Data Service con su propio breaker.
 
 ```python
 import pybreaker
 
-# Crear breaker: abre después de 5 fallos, espera 30s antes de reintentar
+# Un breaker por cada servicio downstream
 auth_breaker = pybreaker.CircuitBreaker(fail_max=5, reset_timeout=30)
+data_breaker = pybreaker.CircuitBreaker(fail_max=5, reset_timeout=30)
 
 @auth_breaker
 def call_auth_service():
     return requests.get(f"{AUTH_SERVICE_URL}/validate", timeout=2)
+
+@data_breaker
+def call_data_service():
+    return requests.get(f"{DATA_SERVICE_URL}/data", timeout=2)
+
 ```
 
-En el API Gateway, envolver las llamadas a Auth y Data Service con su propio breaker.
+Y en el endpoint `/api/data` reemplazas las llamadas directas por las funciones protegidas:
+
+```python
+@app.route("/api/data")
+def get_data():
+    try:
+        auth_resp = call_auth_service()   # antes: requests.get directamente
+        ...
+        data_resp = call_data_service()   # antes: requests.get directamente
+        ...
+    except pybreaker.CircuitBreakerError:
+        # El breaker está abierto — el servicio downstream falló demasiadas veces
+        gateway_errors_total.labels(endpoint="/api/data", error_type="circuit_open").inc()
+        logger.error("Circuit breaker abierto", extra={"request_id": g.request_id})
+        return jsonify({"error": "Service temporarily unavailable"}), 503
+    return requests.get(f"{DATA_SERVICE_URL}/data", timeout=2)
+
+```
+
+También necesitas agregar pybreaker al requirements.txt:
+
+```txt
+pybreaker==1.2.0
+```

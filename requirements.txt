@@ -1,10 +1,12 @@
 # requirements.txt — Dependencias comunes a los 3 microservicios
 
 # Framework web
-flask==3.0.3
+#flask==3.0.3
+flask==3.1.3
 
 # Cliente HTTP (usado por api-gateway para llamar a auth y data)
-requests==2.31.0
+#requests==2.31.0
+requests==2.33.0
 
 # Prometheus client — expone /metrics en formato text/plain
 prometheus-client==0.20.0
@@ -24,3 +26,5 @@ opentelemetry-instrumentation-flask==0.45b0
 # NOTA: debe instalarse explícitamente aunque venga como dependencia
 # transitiva; sin esto el import falla en algunas versiones
 opentelemetry-instrumentation-requests==0.45b0
+
+pybreaker==1.2.0

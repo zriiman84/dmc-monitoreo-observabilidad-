@@ -21,11 +21,11 @@ global:
 
   # ── SMTP (Email) — configuración global ───────────────────
   # Descomenta y completa para activar notificaciones por email
-  # smtp_smarthost: 'smtp.gmail.com:587'
-  # smtp_from: 'alertmanager@midominio.com'
-  # smtp_auth_username: 'alertmanager@midominio.com'
-  # smtp_auth_password: 'TU_APP_PASSWORD'   # NO usar la contraseña real, usar App Password
-  # smtp_require_tls: true
+  smtp_smarthost: 'smtp.gmail.com:587'
+  smtp_from: 'cuenta_from@dominio.com'
+  smtp_auth_username: 'cuenta_from@dominio.com'
+  smtp_auth_password: 'APP_PASSWORD'   # NO usar la contraseña real, usar App Password
+  smtp_require_tls: true
 
   # ── Slack — URL del webhook global ────────────────────────
   # Descomenta para usar Slack como canal global
@@ -114,10 +114,11 @@ receivers:
     #       {{ end }}
 
     # Email: descomenta y completa
-    # email_configs:
-    #   - to: 'oncall@midominio.com'
-    #     subject: '[CRÍTICO] {{ .GroupLabels.alertname }}'
-    #     send_resolved: true
+    email_configs:
+      - to: 'cuenta_to@dominio.com'
+        headers:
+          Subject: '[CRÍTICO] {{ .GroupLabels.alertname }}'
+        send_resolved: true
 
     # Webhook genérico (funciona con n8n, Make, etc.)
     webhook_configs:
